@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-contrib/cors"
@@ -15,6 +18,23 @@ import (
 )
 
 var serveDir string
+
+const (
+	MaxFileCount    = 5
+	MaxTotalSize    = 10 * 1024 * 1024
+	IPRecordTimeout = 24 * time.Hour
+)
+
+type UploadRecord struct {
+	TotalSize int64
+	FileCount int
+	LastUsed  time.Time
+}
+
+var (
+	ipUploadMap = make(map[string]*UploadRecord)
+	mu          sync.RWMutex
+)
 
 func init() {
 	serveDir = os.Getenv("SERVE_DIR")
@@ -38,6 +58,43 @@ type FileInfo struct {
 	Size    int64     `json:"size"`
 	ModTime time.Time `json:"modTime"`
 	IsDir   bool      `json:"isDir"`
+}
+
+func init() {
+	go cleanupExpiredRecords()
+}
+
+func cleanupExpiredRecords() {
+	ticker := time.NewTicker(1 * time.Hour)
+	for range ticker.C {
+		mu.Lock()
+		now := time.Now()
+		for ip, record := range ipUploadMap {
+			if now.Sub(record.LastUsed) > IPRecordTimeout {
+				delete(ipUploadMap, ip)
+			}
+		}
+		mu.Unlock()
+	}
+}
+
+func getClientIP(c *gin.Context) string {
+	xff := c.GetHeader("X-Forwarded-For")
+	if xff != "" {
+		parts := strings.Split(xff, ",")
+		ip := strings.TrimSpace(parts[0])
+		if net.ParseIP(ip) != nil {
+			return ip
+		}
+	}
+	xRealIP := c.GetHeader("X-Real-IP")
+	if xRealIP != "" {
+		if net.ParseIP(xRealIP) != nil {
+			return xRealIP
+		}
+	}
+	ip, _, _ := net.SplitHostPort(c.Request.RemoteAddr)
+	return ip
 }
 
 func GlobalErrorHandler() gin.HandlerFunc {
@@ -115,6 +172,7 @@ func listFiles(c *gin.Context) {
 }
 
 func uploadFiles(c *gin.Context) {
+	clientIP := getClientIP(c)
 	compress := c.PostForm("compress") == "true"
 	form, err := c.MultipartForm()
 	if err != nil {
@@ -125,6 +183,35 @@ func uploadFiles(c *gin.Context) {
 	if len(files) == 0 {
 		c.JSON(http.StatusBadRequest, ApiResponse{Code: 400, Message: "未选择文件"})
 		return
+	}
+
+	var uploadFileCount int
+	var uploadTotalSize int64
+	if compress && len(files) > 1 {
+		uploadFileCount = 1
+		for _, file := range files {
+			uploadTotalSize += file.Size
+		}
+	} else {
+		uploadFileCount = len(files)
+		for _, file := range files {
+			uploadTotalSize += file.Size
+		}
+	}
+
+	mu.RLock()
+	record := ipUploadMap[clientIP]
+	mu.RUnlock()
+
+	if record != nil {
+		if record.FileCount+uploadFileCount > MaxFileCount {
+			c.JSON(http.StatusBadRequest, ApiResponse{Code: 400, Message: fmt.Sprintf("超过最大文件数限制：最多%d个文件", MaxFileCount)})
+			return
+		}
+		if record.TotalSize+uploadTotalSize > MaxTotalSize {
+			c.JSON(http.StatusBadRequest, ApiResponse{Code: 400, Message: fmt.Sprintf("超过最大大小限制：最多%dMB", MaxTotalSize/1024/1024)})
+			return
+		}
 	}
 
 	if compress && len(files) > 1 {
@@ -145,6 +232,14 @@ func uploadFiles(c *gin.Context) {
 			io.Copy(writer, f)
 			f.Close()
 		}
+		mu.Lock()
+		if ipUploadMap[clientIP] == nil {
+			ipUploadMap[clientIP] = &UploadRecord{LastUsed: time.Now()}
+		}
+		ipUploadMap[clientIP].TotalSize += uploadTotalSize
+		ipUploadMap[clientIP].FileCount += uploadFileCount
+		ipUploadMap[clientIP].LastUsed = time.Now()
+		mu.Unlock()
 		c.JSON(http.StatusOK, ApiResponse{Code: 200, Message: "文件已压缩并上传成功"})
 		return
 	}
@@ -153,6 +248,14 @@ func uploadFiles(c *gin.Context) {
 		dst := filepath.Join(serveDir, filepath.Base(file.Filename))
 		c.SaveUploadedFile(file, dst)
 	}
+	mu.Lock()
+	if ipUploadMap[clientIP] == nil {
+		ipUploadMap[clientIP] = &UploadRecord{LastUsed: time.Now()}
+	}
+	ipUploadMap[clientIP].TotalSize += uploadTotalSize
+	ipUploadMap[clientIP].FileCount += uploadFileCount
+	ipUploadMap[clientIP].LastUsed = time.Now()
+	mu.Unlock()
 	c.JSON(http.StatusOK, ApiResponse{Code: 200, Message: "上传成功"})
 }
 
