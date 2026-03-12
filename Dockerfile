@@ -16,8 +16,9 @@ WORKDIR /app
 
 RUN go env -w GOPROXY=https://goproxy.cn,direct
 
-COPY backend/go.mod backend/go.sum* ./
-RUN go mod download || true
+COPY backend/go.mod ./
+COPY backend/go.sum ./
+RUN go mod download
 
 COPY backend/main.go ./
 
