@@ -1,24 +1,39 @@
-FROM golang:1.25-alpine AS builder
+# Stage 1: Build frontend
+FROM node:20-alpine AS frontend-builder
+
+WORKDIR /app/frontend
+
+COPY frontend/package.json ./
+RUN npm install
+
+COPY frontend/ ./
+RUN npm run build
+
+# Stage 2: Build backend
+FROM golang:1.25-alpine AS backend-builder
 
 WORKDIR /app
 
-# Configure proxy for faster builds if needed
 RUN go env -w GOPROXY=https://goproxy.cn,direct
 
-COPY go.mod go.sum ./
+COPY backend/go.mod ./
+COPY backend/go.sum ./
 RUN go mod download
 
-COPY main.go ./
+COPY backend/main.go ./
+
+# Copy frontend dist to backend for embedding
+COPY --from=frontend-builder /app/frontend/dist ./dist
 
 RUN CGO_ENABLED=0 GOOS=linux go build -o server main.go
 
+# Stage 3: Runtime
 FROM alpine:latest
 
 WORKDIR /app
 
-COPY --from=builder /app/server .
+COPY --from=backend-builder /app/server .
 
-# Create data directory
 RUN mkdir -p /app/data
 
 EXPOSE 8207

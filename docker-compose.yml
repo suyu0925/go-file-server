@@ -6,9 +6,9 @@ services:
     ports:
       - "8207:8207"
     volumes:
-      - ./data:/data
+      - ./data:/app/data
     environment:
-      - SERVE_DIR=/data
+      - SERVE_DIR=/app/data
       - GIN_MODE=release
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8207/health"]
