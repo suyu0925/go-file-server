@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-contrib/cors"
@@ -15,6 +17,71 @@ import (
 )
 
 var serveDir string
+
+const (
+	maxUploadSizePerIP  int64 = 10 * 1024 * 1024
+	maxUploadCountPerIP int   = 5
+)
+
+type IPUploadInfo struct {
+	TotalSize int64
+	Count     int
+}
+
+type IPUploadTracker struct {
+	mu    sync.RWMutex
+	store map[string]*IPUploadInfo
+}
+
+func NewIPUploadTracker() *IPUploadTracker {
+	return &IPUploadTracker{
+		store: make(map[string]*IPUploadInfo),
+	}
+}
+
+func (t *IPUploadTracker) Get(ip string) *IPUploadInfo {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.store[ip]
+}
+
+func (t *IPUploadTracker) Add(ip string, size int64, count int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if info, exists := t.store[ip]; exists {
+		info.TotalSize += size
+		info.Count += count
+	} else {
+		t.store[ip] = &IPUploadInfo{
+			TotalSize: size,
+			Count:     count,
+		}
+	}
+}
+
+func (t *IPUploadTracker) CanUpload(ip string, size int64, count int) (bool, string) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	info := t.store[ip]
+	if info == nil {
+		if size > maxUploadSizePerIP {
+			return false, fmt.Sprintf("上传文件总大小超过限制(最大%dMB)", maxUploadSizePerIP/1024/1024)
+		}
+		if count > maxUploadCountPerIP {
+			return false, fmt.Sprintf("上传文件数量超过限制(最多%d个)", maxUploadCountPerIP)
+		}
+		return true, ""
+	}
+	if info.TotalSize+size > maxUploadSizePerIP {
+		return false, fmt.Sprintf("上传文件总大小超过限制(已上传%dMB, 最大%dMB)", info.TotalSize/1024/1024, maxUploadSizePerIP/1024/1024)
+	}
+	if info.Count+count > maxUploadCountPerIP {
+		return false, fmt.Sprintf("上传文件数量超过限制(已上传%d个, 最多%d个)", info.Count, maxUploadCountPerIP)
+	}
+	return true, ""
+}
+
+var ipTracker = NewIPUploadTracker()
 
 func init() {
 	serveDir = os.Getenv("SERVE_DIR")
@@ -114,6 +181,19 @@ func listFiles(c *gin.Context) {
 	c.JSON(http.StatusOK, ApiResponse{Code: 200, Message: "获取成功", Data: result})
 }
 
+func getClientIP(c *gin.Context) string {
+	if xff := c.GetHeader("X-Forwarded-For"); xff != "" {
+		ips := strings.Split(xff, ",")
+		if len(ips) > 0 {
+			return strings.TrimSpace(ips[0])
+		}
+	}
+	if xri := c.GetHeader("X-Real-IP"); xri != "" {
+		return xri
+	}
+	return c.ClientIP()
+}
+
 func uploadFiles(c *gin.Context) {
 	compress := c.PostForm("compress") == "true"
 	form, err := c.MultipartForm()
@@ -127,7 +207,19 @@ func uploadFiles(c *gin.Context) {
 		return
 	}
 
+	clientIP := getClientIP(c)
+
+	var totalSize int64
+	for _, file := range files {
+		totalSize += file.Size
+	}
+
 	if compress && len(files) > 1 {
+		if ok, msg := ipTracker.CanUpload(clientIP, totalSize, 1); !ok {
+			c.JSON(http.StatusForbidden, ApiResponse{Code: 403, Message: msg})
+			return
+		}
+
 		zipFileName := fmt.Sprintf("upload_%s.zip", time.Now().Format("20060102150405"))
 		zipPath := filepath.Join(serveDir, zipFileName)
 		newZipFile, err := os.Create(zipPath)
@@ -145,7 +237,13 @@ func uploadFiles(c *gin.Context) {
 			io.Copy(writer, f)
 			f.Close()
 		}
+		ipTracker.Add(clientIP, totalSize, 1)
 		c.JSON(http.StatusOK, ApiResponse{Code: 200, Message: "文件已压缩并上传成功"})
+		return
+	}
+
+	if ok, msg := ipTracker.CanUpload(clientIP, totalSize, len(files)); !ok {
+		c.JSON(http.StatusForbidden, ApiResponse{Code: 403, Message: msg})
 		return
 	}
 
@@ -153,6 +251,7 @@ func uploadFiles(c *gin.Context) {
 		dst := filepath.Join(serveDir, filepath.Base(file.Filename))
 		c.SaveUploadedFile(file, dst)
 	}
+	ipTracker.Add(clientIP, totalSize, len(files))
 	c.JSON(http.StatusOK, ApiResponse{Code: 200, Message: "上传成功"})
 }
 
