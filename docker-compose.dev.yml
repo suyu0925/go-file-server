@@ -1,0 +1,30 @@
+services:
+  # Backend service for development
+  file-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8207:8207"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - SERVE_DIR=/app/data
+      - STATIC_DIR=/app/web/dist
+      - GIN_MODE=debug
+      - PORT=8207
+    restart: unless-stopped
+
+  # Frontend development server with hot reload
+  web-dev:
+    image: node:20-alpine
+    working_dir: /app
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./web:/app
+      - /app/node_modules
+    command: sh -c "npm install && npm run dev -- --host"
+    environment:
+      - VITE_API_URL=http://localhost:8207
+    restart: unless-stopped
