@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/gin-contrib/cors"
@@ -15,6 +16,22 @@ import (
 )
 
 var serveDir string
+
+const (
+	maxUploadSizePerIP = 10 * 1024 * 1024 // 10MB
+	maxFileCountPerIP  = 5
+)
+
+type IPUploadStats struct {
+	TotalSize  int64
+	FileCount  int
+	LastAccess time.Time
+}
+
+var (
+	ipUploadMap = make(map[string]*IPUploadStats)
+	ipMutex     sync.RWMutex
+)
 
 func init() {
 	serveDir = os.Getenv("SERVE_DIR")
@@ -114,7 +131,48 @@ func listFiles(c *gin.Context) {
 	c.JSON(http.StatusOK, ApiResponse{Code: 200, Message: "获取成功", Data: result})
 }
 
+func getClientIP(c *gin.Context) string {
+	ip := c.ClientIP()
+	if ip == "" {
+		ip = c.Request.RemoteAddr
+	}
+	return ip
+}
+
+func checkIPUploadLimit(ip string, newFiles int64, newFileCount int) (bool, string) {
+	ipMutex.Lock()
+	defer ipMutex.Unlock()
+
+	stats, exists := ipUploadMap[ip]
+	if !exists {
+		ipUploadMap[ip] = &IPUploadStats{
+			TotalSize:  newFiles,
+			FileCount:  newFileCount,
+			LastAccess: time.Now(),
+		}
+		return true, ""
+	}
+
+	// 检查文件数量限制
+	if stats.FileCount+newFileCount > maxFileCountPerIP {
+		return false, fmt.Sprintf("上传文件数量超过限制，每个IP最多上传%d个文件", maxFileCountPerIP)
+	}
+
+	// 检查总大小限制
+	if stats.TotalSize+newFiles > maxUploadSizePerIP {
+		return false, fmt.Sprintf("上传文件总大小超过限制，每个IP最多上传%dMB", maxUploadSizePerIP/(1024*1024))
+	}
+
+	// 更新统计
+	stats.TotalSize += newFiles
+	stats.FileCount += newFileCount
+	stats.LastAccess = time.Now()
+
+	return true, ""
+}
+
 func uploadFiles(c *gin.Context) {
+	clientIP := getClientIP(c)
 	compress := c.PostForm("compress") == "true"
 	form, err := c.MultipartForm()
 	if err != nil {
@@ -124,6 +182,25 @@ func uploadFiles(c *gin.Context) {
 	files := form.File["files"]
 	if len(files) == 0 {
 		c.JSON(http.StatusBadRequest, ApiResponse{Code: 400, Message: "未选择文件"})
+		return
+	}
+
+	// 计算本次上传的总大小和文件数量
+	var totalSize int64
+	for _, file := range files {
+		totalSize += file.Size
+	}
+
+	// 压缩时视为一个文件，否则按实际文件数计算
+	fileCount := 1
+	if !compress || len(files) == 1 {
+		fileCount = len(files)
+	}
+
+	// 检查IP上传限制
+	allowed, msg := checkIPUploadLimit(clientIP, totalSize, fileCount)
+	if !allowed {
+		c.JSON(http.StatusForbidden, ApiResponse{Code: 403, Message: msg})
 		return
 	}
 
