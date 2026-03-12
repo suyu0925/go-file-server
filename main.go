@@ -2,19 +2,37 @@ package main
 
 import (
 	"archive/zip"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 var serveDir string
+var users map[string]User
+var jwtKey = []byte("file-server-jwt-secret-key-2024")
+
+type User struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	UserID   string `json:"userId"`
+}
+
+type Claims struct {
+	Username string `json:"username"`
+	UserID   string `json:"userId"`
+	jwt.RegisteredClaims
+}
 
 func init() {
 	serveDir = os.Getenv("SERVE_DIR")
@@ -24,6 +42,154 @@ func init() {
 	if err := os.MkdirAll(serveDir, 0755); err != nil {
 		log.Fatalf("Failed to create serve directory: %v", err)
 	}
+	users = make(map[string]User)
+}
+
+func hashPassword(password string) string {
+	hash := sha256.Sum256([]byte(password))
+	return hex.EncodeToString(hash[:])
+}
+
+func generateUserID(username string) string {
+	hash := sha256.Sum256([]byte(username + time.Now().String()))
+	return hex.EncodeToString(hash[:])[:16]
+}
+
+func getUserDir(userID string) string {
+	return filepath.Join(serveDir, "users", userID)
+}
+
+func AuthMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		tokenString := c.GetHeader("Authorization")
+		if tokenString == "" {
+			cookie, err := c.Cookie("token")
+			if err == nil {
+				tokenString = cookie
+			}
+		}
+		if strings.HasPrefix(tokenString, "Bearer ") {
+			tokenString = tokenString[7:]
+		}
+		if tokenString == "" {
+			if c.Request.URL.Path == "/" || strings.HasPrefix(c.Request.URL.Path, "/api/auth/") {
+				c.Next()
+				return
+			}
+			c.JSON(http.StatusUnauthorized, ApiResponse{Code: 401, Message: "未登录"})
+			c.Abort()
+			return
+		}
+		claims := &Claims{}
+		token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
+			return jwtKey, nil
+		})
+		if err != nil || !token.Valid {
+			if c.Request.URL.Path == "/" || strings.HasPrefix(c.Request.URL.Path, "/api/auth/") {
+				c.Next()
+				return
+			}
+			c.JSON(http.StatusUnauthorized, ApiResponse{Code: 401, Message: "认证失败"})
+			c.Abort()
+			return
+		}
+		c.Set("username", claims.Username)
+		c.Set("userId", claims.UserID)
+		c.Next()
+	}
+}
+
+func register(c *gin.Context) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := c.BindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, ApiResponse{Code: 400, Message: "请求格式错误"})
+		return
+	}
+	if req.Username == "" || req.Password == "" {
+		c.JSON(http.StatusBadRequest, ApiResponse{Code: 400, Message: "用户名和密码不能为空"})
+		return
+	}
+	if _, exists := users[req.Username]; exists {
+		c.JSON(http.StatusBadRequest, ApiResponse{Code: 400, Message: "用户名已存在"})
+		return
+	}
+	userID := generateUserID(req.Username)
+	users[req.Username] = User{
+		Username: req.Username,
+		Password: hashPassword(req.Password),
+		UserID:   userID,
+	}
+	userDir := getUserDir(userID)
+	if err := os.MkdirAll(userDir, 0755); err != nil {
+		c.JSON(http.StatusInternalServerError, ApiResponse{Code: 500, Message: "创建用户目录失败"})
+		return
+	}
+	expirationTime := time.Now().Add(24 * time.Hour)
+	claims := &Claims{
+		Username: req.Username,
+		UserID:   userID,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(expirationTime),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	tokenString, err := token.SignedString(jwtKey)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ApiResponse{Code: 500, Message: "生成Token失败"})
+		return
+	}
+	c.SetCookie("token", tokenString, 86400, "/", "", false, true)
+	c.JSON(http.StatusOK, ApiResponse{Code: 200, Message: "注册成功", Data: gin.H{"token": tokenString, "username": req.Username}})
+}
+
+func login(c *gin.Context) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := c.BindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, ApiResponse{Code: 400, Message: "请求格式错误"})
+		return
+	}
+	user, exists := users[req.Username]
+	if !exists || user.Password != hashPassword(req.Password) {
+		c.JSON(http.StatusBadRequest, ApiResponse{Code: 400, Message: "用户名或密码错误"})
+		return
+	}
+	expirationTime := time.Now().Add(24 * time.Hour)
+	claims := &Claims{
+		Username: req.Username,
+		UserID:   user.UserID,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(expirationTime),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	tokenString, err := token.SignedString(jwtKey)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ApiResponse{Code: 500, Message: "生成Token失败"})
+		return
+	}
+	c.SetCookie("token", tokenString, 86400, "/", "", false, true)
+	c.JSON(http.StatusOK, ApiResponse{Code: 200, Message: "登录成功", Data: gin.H{"token": tokenString, "username": req.Username}})
+}
+
+func logout(c *gin.Context) {
+	c.SetCookie("token", "", -1, "/", "", false, true)
+	c.JSON(http.StatusOK, ApiResponse{Code: 200, Message: "退出成功"})
+}
+
+func checkAuth(c *gin.Context) {
+	username, _ := c.Get("username")
+	userID, _ := c.Get("userId")
+	if username == nil {
+		c.JSON(http.StatusOK, ApiResponse{Code: 401, Message: "未登录"})
+		return
+	}
+	c.JSON(http.StatusOK, ApiResponse{Code: 200, Message: "已登录", Data: gin.H{"username": username, "userId": userID}})
 }
 
 type ApiResponse struct {
@@ -65,10 +231,19 @@ func main() {
 	r := gin.Default()
 	r.Use(GlobalErrorHandler())
 	r.Use(cors.Default())
+	r.Use(AuthMiddleware())
 
 	r.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "运行中"})
 	})
+
+	auth := r.Group("/api/auth")
+	{
+		auth.POST("/register", register)
+		auth.POST("/login", login)
+		auth.POST("/logout", logout)
+		auth.GET("/check", checkAuth)
+	}
 
 	api := r.Group("/api")
 	{
@@ -77,7 +252,15 @@ func main() {
 		api.POST("/compress", compressFiles)
 	}
 
-	r.StaticFS("/fs", http.Dir(serveDir))
+	r.GET("/fs/*filepath", func(c *gin.Context) {
+		userID, exists := c.Get("userId")
+		if !exists {
+			c.JSON(http.StatusUnauthorized, ApiResponse{Code: 401, Message: "未登录"})
+			return
+		}
+		userDir := getUserDir(userID.(string))
+		http.StripPrefix("/fs/", http.FileServer(http.Dir(userDir))).ServeHTTP(c.Writer, c.Request)
+	})
 
 	r.GET("/", func(c *gin.Context) {
 		c.Header("Content-Type", "text/html; charset=utf-8")
@@ -96,7 +279,9 @@ func main() {
 }
 
 func listFiles(c *gin.Context) {
-	files, err := os.ReadDir(serveDir)
+	userID, _ := c.Get("userId")
+	userDir := getUserDir(userID.(string))
+	files, err := os.ReadDir(userDir)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, ApiResponse{Code: 500, Message: "读取目录失败", Error: err.Error()})
 		return
@@ -115,6 +300,8 @@ func listFiles(c *gin.Context) {
 }
 
 func uploadFiles(c *gin.Context) {
+	userID, _ := c.Get("userId")
+	userDir := getUserDir(userID.(string))
 	compress := c.PostForm("compress") == "true"
 	form, err := c.MultipartForm()
 	if err != nil {
@@ -129,7 +316,7 @@ func uploadFiles(c *gin.Context) {
 
 	if compress && len(files) > 1 {
 		zipFileName := fmt.Sprintf("upload_%s.zip", time.Now().Format("20060102150405"))
-		zipPath := filepath.Join(serveDir, zipFileName)
+		zipPath := filepath.Join(userDir, zipFileName)
 		newZipFile, err := os.Create(zipPath)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, ApiResponse{Code: 500, Message: "创建压缩包失败", Error: err.Error()})
@@ -150,13 +337,15 @@ func uploadFiles(c *gin.Context) {
 	}
 
 	for _, file := range files {
-		dst := filepath.Join(serveDir, filepath.Base(file.Filename))
+		dst := filepath.Join(userDir, filepath.Base(file.Filename))
 		c.SaveUploadedFile(file, dst)
 	}
 	c.JSON(http.StatusOK, ApiResponse{Code: 200, Message: "上传成功"})
 }
 
 func compressFiles(c *gin.Context) {
+	userID, _ := c.Get("userId")
+	userDir := getUserDir(userID.(string))
 	var req struct {
 		Files []string `json:"files"`
 	}
@@ -165,7 +354,7 @@ func compressFiles(c *gin.Context) {
 		return
 	}
 	zipFileName := fmt.Sprintf("archive_%s.zip", time.Now().Format("20060102150405"))
-	zipPath := filepath.Join(serveDir, zipFileName)
+	zipPath := filepath.Join(userDir, zipFileName)
 	newZipFile, err := os.Create(zipPath)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, ApiResponse{Code: 500, Message: "创建压缩包失败", Error: err.Error()})
@@ -175,7 +364,7 @@ func compressFiles(c *gin.Context) {
 	zipWriter := zip.NewWriter(newZipFile)
 	defer zipWriter.Close()
 	for _, filename := range req.Files {
-		f, err := os.Open(filepath.Join(serveDir, filename))
+		f, err := os.Open(filepath.Join(userDir, filename))
 		if err != nil {
 			continue
 		}
@@ -215,9 +404,15 @@ var IndexHTML = `<!DOCTYPE html>
                 </div>
                 <h1 class="text-xl font-bold tracking-tight">极简文件服务</h1>
             </div>
-            <button @click="fetchFiles()" class="p-2 hover:bg-black/5 rounded-full transition-colors" :class="isLoading ? 'animate-spin' : ''">
-                <i data-lucide="refresh-cw" class="w-5 h-5"></i>
-            </button>
+            <div class="flex items-center space-x-4">
+                <span x-show="isLoggedIn" class="text-sm font-medium text-slate-600" x-text="'欢迎, ' + username"></span>
+                <button @click="fetchFiles()" x-show="isLoggedIn" class="p-2 hover:bg-black/5 rounded-full transition-colors" :class="isLoading ? 'animate-spin' : ''">
+                    <i data-lucide="refresh-cw" class="w-5 h-5"></i>
+                </button>
+                <button @click="handleLogout()" x-show="isLoggedIn" class="px-4 py-2 text-sm bg-red-50 hover:bg-red-100 text-red-600 rounded-full transition-colors">
+                    退出
+                </button>
+            </div>
         </div>
     </nav>
 
@@ -230,7 +425,39 @@ var IndexHTML = `<!DOCTYPE html>
         </div>
     </template>
 
-    <main class="flex-1 max-w-[1600px] mx-auto w-full p-6 md:p-12 space-y-10">
+    <!-- Auth Modal -->
+    <div x-show="!isLoggedIn" class="fixed inset-0 bg-black/20 backdrop-blur-sm z-50 flex items-center justify-center">
+        <div class="glass w-full max-w-md mx-4 rounded-3xl shadow-2xl p-8">
+            <div class="text-center space-y-2 mb-8">
+                <div class="w-16 h-16 bg-blue-500 rounded-2xl flex items-center justify-center mx-auto">
+                    <i data-lucide="lock" class="w-8 h-8 text-white"></i>
+                </div>
+                <h2 class="text-2xl font-bold" x-text="showRegister ? '创建账户' : '欢迎回来'"></h2>
+                <p class="text-slate-500 text-sm" x-text="showRegister ? '注册一个新账户开始使用' : '请登录您的账户继续'"></p>
+            </div>
+            <form @submit.prevent="handleAuth" class="space-y-4">
+                <div class="space-y-2">
+                    <label class="text-sm font-medium text-slate-700">用户名</label>
+                    <input type="text" x-model="authUsername" required class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all" placeholder="请输入用户名">
+                </div>
+                <div class="space-y-2">
+                    <label class="text-sm font-medium text-slate-700">密码</label>
+                    <input type="password" x-model="authPassword" required class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all" placeholder="请输入密码">
+                </div>
+                <button type="submit" class="w-full py-3 bg-blue-500 hover:bg-blue-600 text-white rounded-xl font-medium transition-colors flex items-center justify-center space-x-2" :disabled="isAuthLoading">
+                    <i data-lucide="loader-2" class="w-4 h-4 animate-spin" x-show="isAuthLoading"></i>
+                    <span x-text="showRegister ? '注册' : '登录'"></span>
+                </button>
+            </form>
+            <div class="mt-6 text-center text-sm">
+                <button @click="showRegister = !showRegister" class="text-blue-500 hover:underline">
+                    <span x-text="showRegister ? '已有账户？点击登录' : '没有账户？点击注册'"></span>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <main x-show="isLoggedIn" class="flex-1 max-w-[1600px] mx-auto w-full p-6 md:p-12 space-y-10">
         <header class="space-y-2">
             <h2 class="text-4xl md:text-5xl font-bold tracking-tight">我的文件</h2>
             <p class="text-slate-500 text-lg font-medium">管理、预览和分享您的数字资产</p>
@@ -374,10 +601,71 @@ var IndexHTML = `<!DOCTYPE html>
                 dragActive: false,
                 compressOnUpload: false,
                 notification: null,
+                isLoggedIn: false,
+                username: '',
+                showRegister: false,
+                authUsername: '',
+                authPassword: '',
+                isAuthLoading: false,
 
-                init() {
-                    this.fetchFiles();
+                async init() {
+                    await this.checkAuth();
+                    if (this.isLoggedIn) {
+                        this.fetchFiles();
+                    }
                     setTimeout(() => lucide.createIcons(), 100);
+                },
+
+                async checkAuth() {
+                    try {
+                        const res = await fetch('/api/auth/check', { credentials: 'include' });
+                        const data = await res.json();
+                        if (data.code === 200) {
+                            this.isLoggedIn = true;
+                            this.username = data.data.username;
+                        } else {
+                            this.isLoggedIn = false;
+                        }
+                    } catch (e) {
+                        this.isLoggedIn = false;
+                    }
+                },
+
+                async handleAuth() {
+                    this.isAuthLoading = true;
+                    const url = this.showRegister ? '/api/auth/register' : '/api/auth/login';
+                    try {
+                        const res = await fetch(url, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ username: this.authUsername, password: this.authPassword }),
+                            credentials: 'include'
+                        });
+                        const data = await res.json();
+                        if (data.code === 200) {
+                            this.isLoggedIn = true;
+                            this.username = data.data.username;
+                            this.showNotification(this.showRegister ? '注册成功' : '登录成功');
+                            this.fetchFiles();
+                        } else {
+                            this.showNotification(data.message || (this.showRegister ? '注册失败' : '登录失败'), 'error');
+                        }
+                    } catch (e) {
+                        this.showNotification('请求失败', 'error');
+                    } finally {
+                        this.isAuthLoading = false;
+                        this.authPassword = '';
+                    }
+                },
+
+                async handleLogout() {
+                    try {
+                        await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+                    } catch (e) {}
+                    this.isLoggedIn = false;
+                    this.username = '';
+                    this.files = [];
+                    this.showNotification('已退出登录');
                 },
 
                 showNotification(message, type = 'success') {
@@ -388,7 +676,7 @@ var IndexHTML = `<!DOCTYPE html>
                 async fetchFiles() {
                     this.isLoading = true;
                     try {
-                        const res = await fetch('/api/files');
+                        const res = await fetch('/api/files', { credentials: 'include' });
                         const data = await res.json();
                         this.files = data.data || [];
                         this.$nextTick(() => lucide.createIcons());
@@ -427,7 +715,7 @@ var IndexHTML = `<!DOCTYPE html>
                     formData.append('compress', this.compressOnUpload);
 
                     try {
-                        const res = await fetch('/api/upload', { method: 'POST', body: formData });
+                        const res = await fetch('/api/upload', { method: 'POST', body: formData, credentials: 'include' });
                         const data = await res.json();
                         this.showNotification(data.message || '上传成功');
                         await this.fetchFiles();
@@ -450,7 +738,8 @@ var IndexHTML = `<!DOCTYPE html>
                         const res = await fetch('/api/compress', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ files: this.selectedFiles })
+                            body: JSON.stringify({ files: this.selectedFiles }),
+                            credentials: 'include'
                         });
                         const data = await res.json();
                         this.showNotification(data.message || '归档成功');
