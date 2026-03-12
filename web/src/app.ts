@@ -1,78 +1,81 @@
-import { renderNavbar } from './components/Navbar'
-import { renderNotification } from './components/Notification'
-import { renderHeader } from './components/Header'
-import { renderUploadZone } from './components/UploadZone'
-import { renderActionToolbar } from './components/ActionToolbar'
-import { renderFileList } from './components/FileList'
-import { renderFooter } from './components/Footer'
 import type { FileInfo, Notification } from './types'
 
-export function app() {
+// Define the app function that Alpine.js will call
+declare global {
+  interface Window {
+    app: () => AlpineApp;
+  }
+}
+
+interface AlpineApp {
+  files: FileInfo[];
+  selectedFiles: string[];
+  isLoading: boolean;
+  isUploading: boolean;
+  isCompressing: boolean;
+  dragActive: boolean;
+  compressOnUpload: boolean;
+  notification: Notification | null;
+  $nextTick?(callback: () => void): void;
+  init(): void;
+  showNotification(message: string, type?: 'success' | 'error'): void;
+  fetchFiles(): Promise<void>;
+  toggleFile(name: string): void;
+  allSelected(): boolean;
+  toggleAll(): void;
+  handleUpload(files: FileList | null): Promise<void>;
+  handleDrop(e: DragEvent): void;
+  handleCompress(): Promise<void>;
+  formatSize(bytes: number): string;
+  formatDate(dateStr: string): string;
+}
+
+export function app(): AlpineApp {
   return {
-    files: [] as FileInfo[],
-    selectedFiles: [] as string[],
+    files: [],
+    selectedFiles: [],
     isLoading: false,
     isUploading: false,
     isCompressing: false,
     dragActive: false,
     compressOnUpload: false,
-    notification: null as Notification | null,
+    notification: null,
 
     init() {
-      this.render()
       this.fetchFiles()
-      setTimeout(() => (window as any).lucide?.createIcons(), 100)
-    },
-
-    render() {
-      const appEl = document.getElementById('app')
-      if (!appEl) return
-
-      appEl.innerHTML = `
-        ${renderNavbar()}
-        ${renderNotification()}
-        <main class="flex-1 max-w-[1600px] mx-auto w-full p-6 md:p-12 space-y-10">
-          ${renderHeader()}
-          ${renderUploadZone()}
-          ${renderActionToolbar()}
-          ${renderFileList()}
-          ${renderFooter()}
-        </main>
-      `
+      // Re-initialize icons after Alpine renders
+      if (this.$nextTick) {
+        this.$nextTick(() => {
+          setTimeout(() => (window as any).lucide?.createIcons(), 100)
+        })
+      } else {
+        setTimeout(() => (window as any).lucide?.createIcons(), 100)
+      }
     },
 
     showNotification(message: string, type: 'success' | 'error' = 'success') {
       this.notification = { message, type }
       setTimeout(() => this.notification = null, 3000)
-      this.updateNotification()
-    },
-
-    updateNotification() {
-      const container = document.getElementById('notification-container')
-      if (!container) return
-      container.outerHTML = renderNotification()
     },
 
     async fetchFiles() {
       this.isLoading = true
-      this.updateFileList()
       try {
         const res = await fetch('/api/files')
         const data = await res.json()
         this.files = data.data || []
-        setTimeout(() => (window as any).lucide?.createIcons(), 100)
+        if (this.$nextTick) {
+          this.$nextTick(() => {
+            setTimeout(() => (window as any).lucide?.createIcons(), 100)
+          })
+        } else {
+          setTimeout(() => (window as any).lucide?.createIcons(), 100)
+        }
       } catch (e) {
         this.showNotification('获取列表失败', 'error')
       } finally {
         this.isLoading = false
-        this.updateFileList()
       }
-    },
-
-    updateFileList() {
-      const container = document.getElementById('file-list-container')
-      if (!container) return
-      container.outerHTML = renderFileList()
     },
 
     toggleFile(name: string) {
@@ -81,8 +84,6 @@ export function app() {
       } else {
         this.selectedFiles.push(name)
       }
-      this.updateFileList()
-      this.updateActionToolbar()
     },
 
     allSelected() {
@@ -95,20 +96,11 @@ export function app() {
       } else {
         this.selectedFiles = this.files.map(f => f.name)
       }
-      this.updateFileList()
-      this.updateActionToolbar()
-    },
-
-    updateActionToolbar() {
-      const container = document.getElementById('action-toolbar-container')
-      if (!container) return
-      container.outerHTML = renderActionToolbar()
     },
 
     async handleUpload(files: FileList | null) {
       if (!files || files.length === 0) return
       this.isUploading = true
-      this.updateUploadZone()
       const formData = new FormData()
       for (let f of files) formData.append('files', f)
       formData.append('compress', String(this.compressOnUpload))
@@ -122,14 +114,7 @@ export function app() {
         this.showNotification('上传失败', 'error')
       } finally {
         this.isUploading = false
-        this.updateUploadZone()
       }
-    },
-
-    updateUploadZone() {
-      const container = document.getElementById('upload-zone-container')
-      if (!container) return
-      container.outerHTML = renderUploadZone()
     },
 
     handleDrop(e: DragEvent) {
@@ -140,7 +125,6 @@ export function app() {
     async handleCompress() {
       if (this.selectedFiles.length === 0) return
       this.isCompressing = true
-      this.updateActionToolbar()
       try {
         const res = await fetch('/api/compress', {
           method: 'POST',
@@ -155,7 +139,6 @@ export function app() {
         this.showNotification('归档失败', 'error')
       } finally {
         this.isCompressing = false
-        this.updateActionToolbar()
       }
     },
 
@@ -170,11 +153,9 @@ export function app() {
     formatDate(dateStr: string): string {
       const date = new Date(dateStr)
       return date.toLocaleDateString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-    },
-
-    toggleCompressOnUpload() {
-      this.compressOnUpload = !this.compressOnUpload
-      this.updateUploadZone()
     }
   }
 }
+
+// Expose to window for Alpine.js
+window.app = app;
